@@ -16,7 +16,8 @@
 //   it); a loud sound is remembered (where, how far guards hear it, when).
 //   A noise is masked when a remembered loud sound is younger than its hold time and the noise is within
 //   Distance x the loud sound's hearing range (the largest diversion-row fRange of the five soldier
-//   classes, AIManager +0x5AC) of it.
+//   classes, AIManager +0x5AC) of it. A guard's silenced shot is sent as 0x33 like a loud one, so the
+//   weapon is asked (IsSilenced 0x53ED04) and the silenced-gunfire (0x35) range is used.
 //
 // Co-op: lockstep, both PCs run the whole simulation. Every input here is simulation state (the noises
 // themselves, actor positions, the level's TimeSeconds), so both PCs mask the same noises as long as
@@ -52,6 +53,9 @@ constexpr DWORD FN_MakeNoise = 0x007CFA22;      // AActor vf+0x314
 constexpr DWORD CALL_NoiseDispatch = 0x007CFA87; // call 0x593B45 (ecx = noise signal 0x142E02C)
 constexpr DWORD FN_SignalDispatch = 0x00593B45; // bool __thiscall(signal, record*), ret 4
 constexpr DWORD FN_GetAIManager = 0x005817C7;   // AEAIManager* __cdecl()
+constexpr DWORD FN_IsSilenced = 0x0053ED04;     // BOOL __thiscall(weapon)
+constexpr DWORD WPN_NoiseRadius = 0x848;        // the gunfire MakeNoise radius (0x5409E1)
+constexpr DWORD PAWN_Weapon = 0x664;            // the pawn's current weapon
 
 constexpr DWORD AIM_LevelInfo = 0x130;
 constexpr DWORD LI_TimeSeconds = 0x688;
@@ -90,6 +94,8 @@ const Sig kSigs[] = {
     {0x007CFA79, "8D 45 E0 50 B9 2C E0 42 01 F3 0F 11 45 F0", "MakeNoise: dispatch to the noise signal"},
     {FN_SignalDispatch, "55 8B EC 51 53 56 8B F1 FF 46 20 33 DB 33 C0 39", "signal dispatch"},
     {FN_GetAIManager, "E8 69 0F 01 00 85 C0 74 07 8B 80 B8 11 00 00 C3", "AIManager accessor"},
+    {FN_IsSilenced, "56 8B F1 F6 86 54 08 00 00 10 74 05 33 C0 40 5E C3", "IsSilenced"},
+    {0x005409E1, "D9 83 48 08 00 00 8B 13 53 50", "gunfire noise: radius = weapon +0x848, source = weapon"},
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -185,6 +191,21 @@ struct Vec {
 };
 
 bool IsPlayer(const BYTE* a) { return a && (U32(a, ACTOR_Flags64) & 0x100000) != 0; }
+bool IsPawn(const BYTE* a) { return a && (U32(a, ACTOR_Flags64) & 0x200000) != 0; }
+
+using IsSilencedFn = BOOL(__thiscall*)(BYTE*);
+
+// A gunfire noise record's source is the weapon, and its radius is the weapon's +0x848 (0x5409E1).
+bool SilencedGun(BYTE* source, float radius) {
+    if (!source || radius <= 0.0f || *reinterpret_cast<float*>(source + WPN_NoiseRadius) != radius) return false;
+    return reinterpret_cast<IsSilencedFn>(FN_IsSilenced)(source) != 0;
+}
+
+// A gunfire event names the shooter's pawn: ask the weapon in its hands.
+bool SilencedPawn(BYTE* pawn) {
+    BYTE* w = pawn ? *reinterpret_cast<BYTE**>(pawn + PAWN_Weapon) : nullptr;
+    return w && reinterpret_cast<IsSilencedFn>(FN_IsSilenced)(w) != 0;
+}
 
 // The largest hearing range of the five soldier classes for this event (0 if none).
 float HearingRange(BYTE* aim, int type) {
@@ -209,6 +230,7 @@ struct Masker {
     float time;   // level TimeSeconds
     Loud kind;
     int type;
+    bool silenced;
 };
 Masker g_maskers[32];
 int g_maskerNext = 0;
@@ -216,18 +238,18 @@ BYTE* g_level = nullptr;  // LevelInfo the list belongs to
 int g_logLines = 0;
 constexpr int kMaxLogLines = 400;
 
-void Remember(BYTE* level, float now, Loud kind, int type, const Vec& at, float range) {
+void Remember(BYTE* level, float now, Loud kind, int type, bool silenced, const Vec& at, float range) {
     if (level != g_level) {
         memset(g_maskers, 0, sizeof(g_maskers));
         g_level = level;
     }
     Masker& m = g_maskers[g_maskerNext];
     g_maskerNext = (g_maskerNext + 1) % (int)_countof(g_maskers);
-    m = {at, range, now, kind, type};
+    m = {at, range, now, kind, type, silenced};
     if (g_logLines < kMaxLogLines) {
         ++g_logLines;
-        Log("%s 0x%02X at (%.0f, %.0f, %.0f): masks %.1f s within %.1f m", kLoudName[kind], type, at.x, at.y, at.z,
-            g_cfg.hold[kind], range * g_cfg.distance / 100.0f);
+        Log("%s%s 0x%02X at (%.0f, %.0f, %.0f): masks %.1f s within %.1f m", kLoudName[kind], silenced ? " (silenced)" : "",
+            type, at.x, at.y, at.z, g_cfg.hold[kind], range * g_cfg.distance / 100.0f);
     }
 }
 
@@ -246,7 +268,8 @@ const Masker* Covering(BYTE* level, float now, const Vec& at) {
 }
 
 // One noise or event: remember it if it is loud, return true to drop it if it is masked.
-bool Handle(int type, bool byPlayer, bool other, const Vec& at, float radius, const char* via) {
+// silenced: a gunfire noise from a silenced weapon.
+bool Handle(int type, bool byPlayer, bool other, bool silenced, const Vec& at, float radius, const char* via) {
     Kind k = Classify(type, byPlayer, other);
     if (k.quiet == Q_None && k.loud == L_None) return false;
     BYTE* aim = reinterpret_cast<GetAIManagerFn>(FN_GetAIManager)();
@@ -255,9 +278,11 @@ bool Handle(int type, bool byPlayer, bool other, const Vec& at, float radius, co
     float now = *reinterpret_cast<float*>(level + LI_TimeSeconds);
     if (k.loud != L_None) {
         if (g_cfg.hold[k.loud] > 0.0f && g_cfg.distance > 0.0f) {
-            float range = HearingRange(aim, type);
+            // A silenced guard's shot carries as far as silenced gunfire, not loud.
+            float range = HearingRange(aim, silenced ? 0x35 : type);
             if (range <= 0.0f) range = radius > 0.0f && radius < 1.0e6f ? radius : 2000.0f;
-            Remember(level, now, k.loud, type, at, range);
+            if (silenced && radius > 0.0f && radius < range) range = radius;
+            Remember(level, now, k.loud, type, silenced, at, range);
         }
         return false;
     }
@@ -267,8 +292,9 @@ bool Handle(int type, bool byPlayer, bool other, const Vec& at, float radius, co
     if (g_logLines < kMaxLogLines) {
         ++g_logLines;
         float dx = at.x - m->at.x, dy = at.y - m->at.y, dz = at.z - m->at.z;
-        Log("Masked %s 0x%02X (%s) at (%.0f, %.0f, %.0f): %s 0x%02X %.1f m away, %.1f s ago", kQuietName[k.quiet],
-            type, via, at.x, at.y, at.z, kLoudName[m->kind], m->type, sqrtf(dx * dx + dy * dy + dz * dz) / 100.0f,
+        Log("Masked %s 0x%02X (%s) at (%.0f, %.0f, %.0f): %s%s 0x%02X %.1f m away, %.1f s ago", kQuietName[k.quiet],
+            type, via, at.x, at.y, at.z, kLoudName[m->kind], m->silenced ? " (silenced)" : "", m->type,
+            sqrtf(dx * dx + dy * dy + dz * dz) / 100.0f,
             now - m->time);
     }
     return true;
@@ -291,8 +317,11 @@ BYTE __fastcall Hook_NoiseDispatch(BYTE* signal, void* edx, BYTE* rec) {
             BYTE* inst = *reinterpret_cast<BYTE**>(rec + 0x00);
             bool byPlayer = IsPlayer(inst);
             Vec at = *reinterpret_cast<Vec*>(rec + 0x14);
-            drop = Handle(*reinterpret_cast<int*>(rec + 0x0C), byPlayer, inst && !byPlayer, at,
-                          *reinterpret_cast<float*>(rec + 0x08), "noise");
+            int type = *reinterpret_cast<int*>(rec + 0x0C);
+            float radius = *reinterpret_cast<float*>(rec + 0x08);
+            bool silenced = (type == 0x33 || type == 0x34) && inst && !byPlayer &&
+                            SilencedGun(*reinterpret_cast<BYTE**>(rec + 0x04), radius);
+            drop = Handle(type, byPlayer, inst && !byPlayer, silenced, at, radius, "noise");
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         drop = false;
@@ -317,7 +346,8 @@ __declspec(noinline) void Broadcast(int i, int* ev, int a, int b, int c) {
             Vec at = *reinterpret_cast<Vec*>(&ev[2]);
             if (at.x == 0.0f && at.y == 0.0f && at.z == 0.0f && actor)
                 at = *reinterpret_cast<Vec*>(actor + ACTOR_Location);
-            drop = Handle(ev[0], byPlayer, who && !byPlayer, at, 0.0f, "event");
+            bool silenced = (ev[0] == 0x33 || ev[0] == 0x34) && who && !byPlayer && IsPawn(who) && SilencedPawn(who);
+            drop = Handle(ev[0], byPlayer, who && !byPlayer, silenced, at, 0.0f, "event");
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         drop = false;
