@@ -22,8 +22,8 @@
 // themselves, actor positions, the level's TimeSeconds), so both PCs mask the same noises as long as
 // both run the mod with the same settings (Conviction.Sync gives the guest the host's).
 //
-// Other mods: ConvictionNonLethal hooks 7 of the broadcast calls. Whichever loads second chains to the
-// other's hook (a call target inside another module is kept and called).
+// Another mod may hook the same broadcast calls: a call target inside another module is kept and
+// called, whichever loads first.
 // Every address is checked against its expected bytes first; on any mismatch nothing is patched.
 
 #define WIN32_LEAN_AND_MEAN
