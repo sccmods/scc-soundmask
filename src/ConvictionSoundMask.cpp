@@ -22,13 +22,12 @@
 // themselves, actor positions, the level's TimeSeconds), so both PCs mask the same noises as long as
 // both run the mod with the same settings (Conviction.Sync gives the guest the host's).
 //
-// Another mod may hook the same broadcast calls: a call target inside another module is kept and
-// called, whichever loads first.
+// Another mod may hook the same broadcast calls: each site's hook calls what that site called before
+// (scc::ChainCall5), whichever loads first.
 // Every address is checked against its expected bytes first; on any mismatch nothing is patched.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <intrin.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,9 +41,6 @@ using scc::OpenLog;
 using scc::Log;
 using scc::ReadFloat;
 using scc::CheckBytes;
-using scc::WriteCode;
-
-#pragma intrinsic(_ReturnAddress)
 
 namespace {
 
@@ -284,8 +280,8 @@ bool Handle(int type, bool byPlayer, bool other, const Vec& at, float radius, co
 using DispatchFn = BYTE(__fastcall*)(BYTE* signal, void*, BYTE* record);
 using BroadcastFn = void(__cdecl*)(int* ev, int a, int b, int c);
 
-DWORD g_dispatchNext = FN_SignalDispatch;
-DWORD g_callNext[kCalls];
+void* g_dispatchNext = reinterpret_cast<void*>(FN_SignalDispatch);
+void* g_callNext[kCalls];  // per call site: the game's broadcast, or a hook another mod put there
 
 // MakeNoise -> noise signal.
 BYTE __fastcall Hook_NoiseDispatch(BYTE* signal, void* edx, BYTE* rec) {
@@ -305,20 +301,10 @@ BYTE __fastcall Hook_NoiseDispatch(BYTE* signal, void* edx, BYTE* rec) {
     return reinterpret_cast<DispatchFn>(g_dispatchNext)(signal, edx, rec);
 }
 
-// AI event broadcasts. The caller (return address - 5) picks the next hook in the chain.
-void __cdecl Hook_Broadcast(int* ev, int a, int b, int c) {
-    DWORD site = reinterpret_cast<DWORD>(_ReturnAddress()) - 5;
-    DWORD next = FN_Broadcast;
-    int lo = 0, hi = kCalls - 1;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        if (kBroadcastCalls[mid] == site) {
-            next = g_callNext[mid];
-            break;
-        }
-        if (kBroadcastCalls[mid] < site) lo = mid + 1;
-        else hi = mid - 1;
-    }
+// AI event broadcast from call site i. Each site has its own thunk (below), so the chain never
+// depends on return addresses.
+__declspec(noinline) void Broadcast(int i, int* ev, int a, int b, int c) {
+    void* next = g_callNext[i] ? g_callNext[i] : reinterpret_cast<void*>(FN_Broadcast);
     bool drop = false;
     __try {
         if (ev) {
@@ -339,31 +325,22 @@ void __cdecl Hook_Broadcast(int* ev, int a, int b, int c) {
     if (!drop) reinterpret_cast<BroadcastFn>(next)(ev, a, b, c);
 }
 
+template <int I>
+void __cdecl Hook_BroadcastAt(int* ev, int a, int b, int c) {
+    Broadcast(I, ev, a, b, c);
+}
+#define SM_H4(n) &Hook_BroadcastAt<n>, &Hook_BroadcastAt<n + 1>, &Hook_BroadcastAt<n + 2>, &Hook_BroadcastAt<n + 3>
+#define SM_H16(n) SM_H4(n), SM_H4(n + 4), SM_H4(n + 8), SM_H4(n + 12)
+const BroadcastFn kHooks[] = {SM_H16(0), SM_H16(16), SM_H16(32), SM_H16(48), SM_H4(64)};
+#undef SM_H16
+#undef SM_H4
+static_assert(_countof(kHooks) == kCalls, "one hook per broadcast call");
+
 // ---------------------------------------------------------------------------------------------
 // Install
 // ---------------------------------------------------------------------------------------------
-DWORD CallTarget(DWORD site) {
-    auto p = reinterpret_cast<const BYTE*>(site);
-    if (p[0] != 0xE8) return 0;
-    return site + 5 + *reinterpret_cast<const DWORD*>(p + 1);
-}
-
-// The game's own target, or a hook in another loaded module (chained).
-bool Chainable(DWORD target, DWORD game) {
-    if (target == game) return true;
-    HMODULE owner = nullptr;
-    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCSTR>(target), &owner);
-    return owner && owner != GetModuleHandleA(nullptr);
-}
-
-bool PatchCall(DWORD site, const void* target) {
-    BYTE b[5] = {0xE8};
-    DWORD rel = reinterpret_cast<DWORD>(target) - (site + 5);
-    memcpy(b + 1, &rel, 4);
-    return WriteCode(site, b, 5);
-}
-
+// Every site is a 5-byte "E8 rel32" call. ChainCall5 keeps a hook another mod put there in the chain
+// (called next), whichever mod loads first, and checks and writes under the shared patch lock.
 bool Install() {
     if (GetModuleHandleA(nullptr) != reinterpret_cast<HMODULE>(0x400000)) {
         Log("Unexpected image base; disabled");
@@ -376,35 +353,29 @@ bool Install() {
             ok = false;
         }
     }
-    DWORD t = CallTarget(CALL_NoiseDispatch);
-    if (!Chainable(t, FN_SignalDispatch)) {
-        Log("MakeNoise dispatch call %08lX targets %08lX, expected %08lX", CALL_NoiseDispatch, t, FN_SignalDispatch);
-        ok = false;
-    }
     if (!ok) return false;
 
-    g_dispatchNext = t;
-    if (!PatchCall(CALL_NoiseDispatch, reinterpret_cast<const void*>(&Hook_NoiseDispatch))) {
-        Log("Could not patch the MakeNoise dispatch");
+    void* next = nullptr;
+    int r = scc::ChainCall5(CALL_NoiseDispatch, FN_SignalDispatch, reinterpret_cast<void*>(&Hook_NoiseDispatch), &next);
+    if (r <= 0) {
+        Log("MakeNoise dispatch call %08lX: unexpected target; nothing was changed", CALL_NoiseDispatch);
         return false;
     }
+    if (r == 1) g_dispatchNext = next;
     int done = 0, chained = 0;
     for (int i = 0; i < kCalls; ++i) {
-        DWORD site = kBroadcastCalls[i];
-        DWORD cur = CallTarget(site);
-        g_callNext[i] = FN_Broadcast;
-        if (!Chainable(cur, FN_Broadcast)) {
-            Log("Broadcast call %08lX targets %08lX; left alone", site, cur);
+        next = nullptr;
+        r = scc::ChainCall5(kBroadcastCalls[i], FN_Broadcast, reinterpret_cast<void*>(kHooks[i]), &next);
+        if (r <= 0) {
+            Log("Broadcast call %08lX: unexpected target; left alone", kBroadcastCalls[i]);
             continue;
         }
-        g_callNext[i] = cur;
-        if (PatchCall(site, reinterpret_cast<const void*>(&Hook_Broadcast))) {
-            ++done;
-            if (cur != FN_Broadcast) ++chained;
-        }
+        if (r == 1) g_callNext[i] = next;
+        ++done;
+        if (g_callNext[i] != reinterpret_cast<void*>(FN_Broadcast)) ++chained;
     }
-    Log("Hooks installed: MakeNoise%s, %d of %d event broadcasts (%d chained to another mod)",
-        t != FN_SignalDispatch ? " (chained)" : "", done, kCalls, chained);
+    Log("Hooks installed: MakeNoise%s, %d of %d event broadcasts (%d after a hook another mod put there)",
+        g_dispatchNext != reinterpret_cast<void*>(FN_SignalDispatch) ? " (chained)" : "", done, kCalls, chained);
     return true;
 }
 
