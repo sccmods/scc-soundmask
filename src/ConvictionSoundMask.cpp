@@ -1,4 +1,5 @@
-// ConvictionSoundMask - Ultimate ASI Loader plugin for Splinter Cell: Conviction (PC, Conviction_game.exe 1.04).
+// ConvictionSoundMask - Ultimate ASI Loader plugin for Splinter Cell: Conviction (PC, Conviction_game.exe:
+// retail 1.04 and the Ubisoft Connect 2015 build; the addresses in comments are retail).
 //
 // Loud sounds drown out the noise Sam makes. For a few seconds after an explosion, enemy gunfire or an
 // alarm, guards don't hear Sam's takedowns, falling bodies, gunshots, bullet impacts, breakage or
@@ -46,14 +47,28 @@ using scc::CheckBytes;
 namespace {
 
 // ---------------------------------------------------------------------------------------------
-// Game addresses (Conviction_game.exe, image base 0x400000, no ASLR)
+// Game addresses (Conviction_game.exe, image base 0x400000, no ASLR). Comments give retail 1.04
+// addresses; ResolveAddresses picks the running build's (0 = unknown build).
 // ---------------------------------------------------------------------------------------------
-constexpr DWORD FN_Broadcast = 0x00586161;      // void __cdecl(event*, int, int, int)
-constexpr DWORD FN_MakeNoise = 0x007CFA22;      // AActor vf+0x314
-constexpr DWORD CALL_NoiseDispatch = 0x007CFA87; // call 0x593B45 (ecx = noise signal 0x142E02C)
-constexpr DWORD FN_SignalDispatch = 0x00593B45; // bool __thiscall(signal, record*), ret 4
-constexpr DWORD FN_GetAIManager = 0x005817C7;   // AEAIManager* __cdecl()
-constexpr DWORD FN_IsSilenced = 0x0053ED04;     // BOOL __thiscall(weapon)
+DWORD FN_Broadcast = 0;       // void __cdecl(event*, int, int, int)
+DWORD FN_MakeNoise = 0;       // AActor vf+0x314
+DWORD CALL_NoiseDispatch = 0; // call 0x593B45 (ecx = noise signal 0x142E02C)
+DWORD FN_SignalDispatch = 0;  // bool __thiscall(signal, record*), ret 4
+DWORD FN_GetAIManager = 0;    // AEAIManager* __cdecl()
+DWORD FN_IsSilenced = 0;      // BOOL __thiscall(weapon)
+DWORD SIG_NoiseCall = 0;      // MakeNoise: lea eax, record; mov ecx, noise signal
+DWORD SIG_GunNoise = 0;       // gunfire MakeNoise arguments
+
+void ResolveAddresses() {  //              retail 1.04   Ubisoft 2015
+    FN_Broadcast = scc::VA(0x00586161, 0x00586684);
+    FN_MakeNoise = scc::VA(0x007CFA22, 0x007CFDD0);
+    CALL_NoiseDispatch = scc::VA(0x007CFA87, 0x007CFE35);
+    FN_SignalDispatch = scc::VA(0x00593B45, 0x0063BAAE);
+    FN_GetAIManager = scc::VA(0x005817C7, 0x00581D3F);
+    FN_IsSilenced = scc::VA(0x0053ED04, 0x0053F433);
+    SIG_NoiseCall = scc::VA(0x007CFA79, 0x007CFE27);
+    SIG_GunNoise = scc::VA(0x005409E1, 0x005410F0);
+}
 constexpr DWORD WPN_NoiseRadius = 0x848;        // the gunfire MakeNoise radius (0x5409E1)
 constexpr DWORD PAWN_Weapon = 0x664;            // the pawn's current weapon
 
@@ -69,8 +84,8 @@ constexpr DWORD ACTOR_Flags64 = 0x64;           // 0x100000 player pawn, 0x20000
 constexpr DWORD ACTOR_Location = 0x94;
 constexpr DWORD CTRL_Pawn = 0x388;              // AController.Pawn
 
-// Every direct call to FN_Broadcast (notes\scripts\mask-re\t_bc.py).
-const DWORD kBroadcastCalls[] = {
+// Every direct call to FN_Broadcast (notes\scripts\mask-re\t_bc.py), retail 1.04.
+const DWORD kBroadcastCallsRetail[] = {
     0x004C09E3, 0x0052E4C4, 0x0052E4D7, 0x0052E4EA, 0x0052EADB, 0x0052EAF0, 0x0052EC88, 0x0052EC9B,
     0x0052ECAE, 0x00531966, 0x00534C71, 0x00534C92, 0x005389D8, 0x0053AC07, 0x0053AC3D, 0x0053AC50,
     0x0053AC76, 0x0053AC89, 0x0053ADF7, 0x0053AE24, 0x00540577, 0x00540593, 0x0054067E, 0x00540749,
@@ -81,21 +96,39 @@ const DWORD kBroadcastCalls[] = {
     0x0070484F, 0x00704863, 0x00705119, 0x0071A0F3, 0x0073D4AE, 0x00753578, 0x007537EB, 0x00755A50,
     0x00759166, 0x007595B5, 0x0075B7B0, 0x0075C092,
 };
-constexpr int kCalls = (int)_countof(kBroadcastCalls);
+// The same calls in the Ubisoft 2015 build, in the same order (same events pushed before each).
+const DWORD kBroadcastCallsUbi[] = {
+    0x004C0DE0, 0x0052ECC6, 0x0052ECD9, 0x0052ECEC, 0x0052F2DD, 0x0052F2F2, 0x0052F48A, 0x0052F49D,
+    0x0052F4B0, 0x00532168, 0x00535741, 0x00535762, 0x005391BA, 0x0053B33B, 0x0053B371, 0x0053B384,
+    0x0053B3AA, 0x0053B3BD, 0x0053B52B, 0x0053B558, 0x00540C86, 0x00540CA2, 0x00540D8D, 0x00540E58,
+    0x00541AC1, 0x00545290, 0x00545302, 0x005470CF, 0x005470E2, 0x005496A2, 0x005496B6, 0x0054A0B3,
+    0x0054A0C7, 0x0054C8D6, 0x0055D9D7, 0x0055DA6D, 0x0055DA82, 0x005870C7, 0x005870DB, 0x0058723A,
+    0x0058E3BC, 0x0058E3D7, 0x0060C515, 0x006289B3, 0x00633E15, 0x0064F725, 0x00679134, 0x006882DD,
+    0x0069110F, 0x00692D9C, 0x00692E50, 0x006EE1FB, 0x007027CE, 0x007043B7, 0x007043CD, 0x007043F6,
+    0x00704BB0, 0x00704BC4, 0x0070547A, 0x0071A417, 0x0073D806, 0x007538F2, 0x00753B65, 0x00755DDA,
+    0x007594BB, 0x0075990A, 0x0075BB0A, 0x0075C3EC,
+};
+constexpr int kCalls = (int)_countof(kBroadcastCallsRetail);
+static_assert(_countof(kBroadcastCallsUbi) == kCalls, "one Ubisoft address per retail call");
+const DWORD* g_broadcastCalls = nullptr;  // the running build's list (ResolveAddresses)
 
 struct Sig {
-    DWORD va;
-    const char* hex;
+    const DWORD* va;
+    const char* hex;     // retail 1.04
+    const char* hexUbi;  // Ubisoft 2015 (rel32 / absolute operands differ), null = same as retail
     const char* what;
 };
 const Sig kSigs[] = {
-    {FN_Broadcast, "55 8B EC 83 EC 58 53 57 E8 59 B6 FF FF 8B D8 33", "AI event broadcast"},
-    {FN_MakeNoise, "55 8B EC F3 0F 10 45 08 83 EC 20 57 8B D1 6A 08 33 C0 0F 2F", "MakeNoise"},
-    {0x007CFA79, "8D 45 E0 50 B9 2C E0 42 01 F3 0F 11 45 F0", "MakeNoise: dispatch to the noise signal"},
-    {FN_SignalDispatch, "55 8B EC 51 53 56 8B F1 FF 46 20 33 DB 33 C0 39", "signal dispatch"},
-    {FN_GetAIManager, "E8 69 0F 01 00 85 C0 74 07 8B 80 B8 11 00 00 C3", "AIManager accessor"},
-    {FN_IsSilenced, "56 8B F1 F6 86 54 08 00 00 10 74 05 33 C0 40 5E C3", "IsSilenced"},
-    {0x005409E1, "D9 83 48 08 00 00 8B 13 53 50", "gunfire noise: radius = weapon +0x848, source = weapon"},
+    {&FN_Broadcast, "55 8B EC 83 EC 58 53 57 E8 59 B6 FF FF 8B D8 33", "55 8B EC 83 EC 58 53 57 E8 AE B6 FF FF 8B D8 33",
+     "AI event broadcast"},
+    {&FN_MakeNoise, "55 8B EC F3 0F 10 45 08 83 EC 20 57 8B D1 6A 08 33 C0 0F 2F", nullptr, "MakeNoise"},
+    {&SIG_NoiseCall, "8D 45 E0 50 B9 2C E0 42 01 F3 0F 11 45 F0", "8D 45 E0 50 B9 EC F0 42 01 F3 0F 11 45 F0",
+     "MakeNoise: dispatch to the noise signal"},
+    {&FN_SignalDispatch, "55 8B EC 51 53 56 8B F1 FF 46 20 33 DB 33 C0 39", nullptr, "signal dispatch"},
+    {&FN_GetAIManager, "E8 69 0F 01 00 85 C0 74 07 8B 80 B8 11 00 00 C3", "E8 65 0F 01 00 85 C0 74 07 8B 80 B8 11 00 00 C3",
+     "AIManager accessor"},
+    {&FN_IsSilenced, "56 8B F1 F6 86 54 08 00 00 10 74 05 33 C0 40 5E C3", nullptr, "IsSilenced"},
+    {&SIG_GunNoise, "D9 83 48 08 00 00 8B 13 53 50", nullptr, "gunfire noise: radius = weapon +0x848, source = weapon"},
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -306,7 +339,7 @@ bool Handle(int type, bool byPlayer, bool other, bool silenced, const Vec& at, f
 using DispatchFn = BYTE(__fastcall*)(BYTE* signal, void*, BYTE* record);
 using BroadcastFn = void(__cdecl*)(int* ev, int a, int b, int c);
 
-void* g_dispatchNext = reinterpret_cast<void*>(FN_SignalDispatch);
+void* g_dispatchNext = nullptr;  // FN_SignalDispatch or another mod's hook (Install)
 void* g_callNext[kCalls];  // per call site: the game's broadcast, or a hook another mod put there
 
 // MakeNoise -> noise signal.
@@ -376,10 +409,20 @@ bool Install() {
         Log("Unexpected image base; disabled");
         return false;
     }
+    int build = scc::GameBuild();
+    Log("Game build: %s", scc::BuildName(build));
+    ResolveAddresses();
+    if (!FN_Broadcast) {
+        Log("Not available on %s", scc::BuildName(build));
+        return false;
+    }
+    bool ubi = build == scc::BUILD_UBI2015;
+    g_broadcastCalls = ubi ? kBroadcastCallsUbi : kBroadcastCallsRetail;
+    g_dispatchNext = reinterpret_cast<void*>(FN_SignalDispatch);
     bool ok = true;
     for (const Sig& s : kSigs) {
-        if (!CheckBytes(s.va, s.hex)) {
-            Log("Signature mismatch at %08lX (%s)", s.va, s.what);
+        if (!CheckBytes(*s.va, ubi && s.hexUbi ? s.hexUbi : s.hex)) {
+            Log("Signature mismatch at %08lX (%s)", *s.va, s.what);
             ok = false;
         }
     }
@@ -395,9 +438,9 @@ bool Install() {
     int done = 0, chained = 0;
     for (int i = 0; i < kCalls; ++i) {
         next = nullptr;
-        r = scc::ChainCall5(kBroadcastCalls[i], FN_Broadcast, reinterpret_cast<void*>(kHooks[i]), &next);
+        r = scc::ChainCall5(g_broadcastCalls[i], FN_Broadcast, reinterpret_cast<void*>(kHooks[i]), &next);
         if (r <= 0) {
-            Log("Broadcast call %08lX: unexpected target; left alone", kBroadcastCalls[i]);
+            Log("Broadcast call %08lX: unexpected target; left alone", g_broadcastCalls[i]);
             continue;
         }
         if (r == 1) g_callNext[i] = next;
