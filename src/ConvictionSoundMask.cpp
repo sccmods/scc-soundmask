@@ -416,8 +416,12 @@ bool Install() {
         Log("Not available on %s", scc::BuildName(build));
         return false;
     }
-    bool ubi = build == scc::BUILD_UBI2015;
-    g_broadcastCalls = ubi ? kBroadcastCallsUbi : kBroadcastCallsRetail;
+    bool ubi = scc::UbiLayout(build);
+    static DWORD steamCalls[kCalls];
+    if (build == scc::BUILD_STEAM) {
+        for (int i = 0; i < kCalls; ++i) steamCalls[i] = scc::VA(0, kBroadcastCallsUbi[i]);
+        g_broadcastCalls = steamCalls;
+    } else g_broadcastCalls = ubi ? kBroadcastCallsUbi : kBroadcastCallsRetail;
     g_dispatchNext = reinterpret_cast<void*>(FN_SignalDispatch);
     bool ok = true;
     for (const Sig& s : kSigs) {
